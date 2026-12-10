@@ -1,4 +1,291 @@
-RuntimeError(f"Upload failed {r2.status_code}: {r2.text[:300]}")
+#!/usr/bin/env python3
+"""
+AUTO CHANNEL - free, end to end.
+
+Each run it:
+  1. checks the creators you listed and picks the fastest-rising new video
+  2. downloads it and transcribes it (Whisper)
+  3. picks the best moments and cuts vertical 9:16 clips
+  4. adds animated word-by-word captions
+  5. uploads the clips to YOUR channel, scheduled a few hours apart
+
+Commands:
+  python auto_channel.py          run once
+  python auto_channel.py login    one-time: connect your YouTube channel
+
+Only list creators who allow clipping/reuse of their videos.
+Settings can be edited below or set as environment variables (GitHub Actions).
+"""
+import json, os, re, shutil, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# ======================= SETTINGS =======================
+# Channel links (or single video links) of creators who ALLOW clipping.
+CHANNELS_IN_FILE = [
+    # "https://www.youtube.com/@SomePodcast",
+]
+CLIPS_PER_RUN = int(os.environ.get("CLIPS_PER_RUN", 3))
+MIN_LEN, MAX_LEN = 25, 55          # clip length (seconds)
+MODE = os.environ.get("MODE", "blur")   # "blur" (whole frame) or "crop" (zoom on center)
+QUALITY = int(os.environ.get("QUALITY", 720))   # source download height; lower = faster
+MAX_ANALYZE_MIN = 90               # only look at the first N minutes of a video
+SPACING_HOURS = int(os.environ.get("SPACING_HOURS", 8))   # gap between scheduled uploads
+UPLOAD = os.environ.get("UPLOAD", "1") == "1"   # "0" = just make the clips
+# ========================================================
+
+CHANNELS = [c for c in re.split(r"[\s,]+", os.environ.get("CHANNELS", "")) if c] or CHANNELS_IN_FILE
+WORK, OUT, STATE = Path("work"), Path("clips"), Path("state.json")
+COOKIES = Path("cookies.txt")
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+
+HOOKS = {"secret", "never", "always", "mistake", "truth", "crazy", "insane",
+         "biggest", "worst", "best", "why", "how", "money", "stop", "nobody",
+         "everyone", "actually", "wrong", "lesson", "story", "problem", "real"}
+
+
+def run(cmd):
+    subprocess.run(cmd, check=True)
+
+
+# ---------------------------------------------------------------- state
+def load_state():
+    if STATE.exists():
+        return json.loads(STATE.read_text())
+    return {"done": [], "last_publish": None}
+
+
+def save_state(st):
+    STATE.write_text(json.dumps(st, indent=1))
+
+
+# ------------------------------------------------- 1. find rising video
+def ytdlp():
+    cmd = ["yt-dlp", "--js-runtimes", "node", "--remote-components", "ejs:github"]
+    if COOKIES.exists():
+        cmd += ["--cookies", str(COOKIES)]
+    return cmd
+
+
+def is_video_url(u):
+    return "watch?v=" in u or "youtu.be/" in u
+
+
+def pick_trending(state):
+    """Pick the unprocessed video gaining views fastest (views per hour)."""
+    best, now = None, time.time()
+    for src in CHANNELS:
+        url = src if is_video_url(src) else src.rstrip("/").removesuffix("/videos") + "/videos"
+        cmd = ytdlp() + ["-J", "--skip-download"]
+        if not is_video_url(src):
+            cmd += ["--playlist-end", "6"]
+        try:
+            data = json.loads(subprocess.check_output(cmd + [url], text=True))
+        except Exception as e:
+            print(f"  could not read {src}: {e}")
+            continue
+        entries = [data] if is_video_url(src) else (data.get("entries") or [])
+        for e in entries:
+            if not e or e.get("id") in state["done"]:
+                continue
+            dur = e.get("duration") or 0
+            if not (900 <= dur <= 3 * 3600):                      # 15 min - 3 h
+                continue
+            if e.get("live_status") in ("is_live", "is_upcoming"):
+                continue
+            age_h = max((now - (e.get("timestamp") or now)) / 3600, 6)
+            if age_h > 24 * 30:
+                continue
+            velocity = (e.get("view_count") or 0) / age_h
+            if best is None or velocity > best[0]:
+                best = (velocity, e)
+    return best[1] if best else None
+
+
+# --------------------------------------------------------- 2. download
+def download(entry):
+    shutil.rmtree(WORK, ignore_errors=True)
+    WORK.mkdir()
+    url = entry.get("webpage_url") or f"https://www.youtube.com/watch?v={entry['id']}"
+    run(ytdlp() + ["-f", f"bv*[height<={QUALITY}]+ba/b[height<={QUALITY}]",
+                   "--merge-output-format", "mp4", "-o", str(WORK / "source.%(ext)s"), url])
+    return str(WORK / "source.mp4"), url
+
+
+def transcribe(video):
+    from faster_whisper import WhisperModel
+    try:
+        import ctranslate2
+        gpu = ctranslate2.get_cuda_device_count() > 0
+    except Exception:
+        gpu = False
+    wav = str(WORK / "audio.wav")
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-t", str(MAX_ANALYZE_MIN * 60),
+         "-vn", "-ac", "1", "-ar", "16000", wav])
+    model = WhisperModel(os.environ.get("WHISPER_MODEL", "small" if gpu else "base"),
+                         device="cuda" if gpu else "cpu",
+                         compute_type="float16" if gpu else "int8")
+    segs, _ = model.transcribe(wav, word_timestamps=True, vad_filter=True)
+    sents, words = [], []
+    for s in segs:
+        sents.append({"start": s.start, "end": s.end, "text": s.text.strip()})
+        for w in (s.words or []):
+            words.append((w.start, w.end, w.word.strip()))
+    return sents, words
+
+
+# ------------------------------------------------- 3. pick best moments
+def score(text, dur):
+    t = text.lower()
+    toks = re.findall(r"[a-z']+", t)
+    if not toks:
+        return 0
+    s = 2 * sum(w in HOOKS for w in toks)
+    s += 3 * sum(w in HOOKS for w in toks[:12])        # strong opening hook
+    s += 1.5 * t.count("?") + t.count("!")
+    s += 1 if any(c.isdigit() for c in t) else 0
+    s -= 0.5 * sum(w in {"um", "uh"} for w in toks)
+    s += min(len(toks) / dur, 4)                        # speech density
+    return s
+
+
+def pick_clips(sents):
+    cands = []
+    for i, a in enumerate(sents):
+        pause = a["start"] - sents[i - 1]["end"] if i else 1.0
+        for j in range(i, len(sents)):
+            dur = sents[j]["end"] - a["start"]
+            if dur > MAX_LEN:
+                break
+            if dur >= MIN_LEN:
+                text = " ".join(x["text"] for x in sents[i:j + 1])
+                if len(text.split()) / dur >= 1.2:       # skip silence / music
+                    sc = score(text, dur) + (1 if pause > 0.6 else 0)
+                    cands.append((sc, a["start"], sents[j]["end"], text))
+                break
+    cands.sort(reverse=True)
+    chosen = []
+    for c in cands:
+        if all(c[2] < k[1] - 2 or c[1] > k[2] + 2 for k in chosen):
+            chosen.append(c)
+        if len(chosen) == CLIPS_PER_RUN:
+            break
+    return sorted(chosen, key=lambda c: c[1])
+
+
+# -------------------------------------------- 4. animated captions + cut
+def ts(t):
+    t = max(t, 0)
+    return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
+
+
+ASS_HEAD = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+
+[V4+ Styles]
+Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
+Style: Default,Arial,80,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,1,0,1,7,0,2,50,50,480,1
+
+[Events]
+Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+"""
+POP = r"{\fscx88\fscy88\t(0,90,\fscx118\fscy118)\c&H0000FFFF&}"   # yellow, pops in
+
+
+def clean(w):
+    return re.sub(r"[^\w'%$!?]", "", w).upper()
+
+
+def make_ass(words, start, end, path):
+    ws = [(a, b, clean(t)) for a, b, t in words if a >= start and b <= end and clean(t)]
+    lines = []
+    for k in range(0, len(ws), 3):                       # 3 words on screen at a time
+        chunk = ws[k:k + 3]
+        for i, (a, b, _) in enumerate(chunk):
+            nxt = chunk[i + 1][0] if i + 1 < len(chunk) else b + 0.15
+            parts = [(POP + t + r"{\r}") if j == i else t
+                     for j, (_, _, t) in enumerate(chunk)]
+            lines.append(f"Dialogue: 0,{ts(a - start)},{ts(nxt - start)},Default,,0,0,0,,{' '.join(parts)}")
+    Path(path).write_text(ASS_HEAD + "\n".join(lines), encoding="utf-8")
+
+
+def render(video, start, end, ass, out):
+    if MODE == "crop":
+        v = ["-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass={ass}"]
+    else:
+        fc = ("[0:v]split[a][b];[a]scale=1080:1920,boxblur=25:5[bg];"
+              "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
+              f"ass={ass}[v]")
+        v = ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
+    run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-i", video,
+         "-t", str(end - start), *v, "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(out)])
+
+
+# ------------------------------------------------------ 5. YouTube upload
+def login():
+    import requests
+    cid, sec = os.environ["YT_CLIENT_ID"], os.environ["YT_CLIENT_SECRET"]
+    r = requests.post("https://oauth2.googleapis.com/device/code", timeout=30,
+                      data={"client_id": cid, "scope": "https://www.googleapis.com/auth/youtube"}).json()
+    print(f"\nOn your phone open: {r['verification_url']}\nEnter this code: {r['user_code']}\n")
+    interval, deadline = r.get("interval", 5), time.time() + r["expires_in"]
+    while time.time() < deadline:
+        time.sleep(interval)
+        t = requests.post(TOKEN_URL, timeout=30, data={
+            "client_id": cid, "client_secret": sec, "device_code": r["device_code"],
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code"}).json()
+        if "refresh_token" in t:
+            Path("token.json").write_text(json.dumps(
+                {"client_id": cid, "client_secret": sec, "refresh_token": t["refresh_token"]}))
+            print("Connected. Save this as the YT_REFRESH_TOKEN secret:\n" + t["refresh_token"])
+            return
+        if t.get("error") == "slow_down":
+            interval += 5
+        elif t.get("error") != "authorization_pending":
+            print("Login failed:", t)
+            return
+    print("Code expired - run login again.")
+
+
+def access_token():
+    import requests
+    cid, sec, rt = (os.environ.get("YT_CLIENT_ID"), os.environ.get("YT_CLIENT_SECRET"),
+                    os.environ.get("YT_REFRESH_TOKEN"))
+    if not rt and Path("token.json").exists():
+        tj = json.loads(Path("token.json").read_text())
+        cid, sec, rt = tj["client_id"], tj["client_secret"], tj["refresh_token"]
+    if not (cid and sec and rt):
+        raise RuntimeError("Not logged in: run `python auto_channel.py login` first.")
+    r = requests.post(TOKEN_URL, timeout=30, data={
+        "client_id": cid, "client_secret": sec, "refresh_token": rt, "grant_type": "refresh_token"})
+    r.raise_for_status()
+    return r.json()["access_token"]
+
+
+def upload(path, title, desc, tags, publish_at):
+    import requests
+    body = {"snippet": {"title": title, "description": desc, "tags": tags, "categoryId": "24"},
+            "status": {"privacyStatus": "private" if publish_at else "public",
+                       "selfDeclaredMadeForKids": False}}
+    if publish_at:
+        body["status"]["publishAt"] = publish_at
+    size = os.path.getsize(path)
+    r = requests.post(
+        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        timeout=60, data=json.dumps(body),
+        headers={"Authorization": f"Bearer {access_token()}",
+                 "Content-Type": "application/json; charset=UTF-8",
+                 "X-Upload-Content-Type": "video/mp4", "X-Upload-Content-Length": str(size)})
+    if r.status_code != 200:
+        raise RuntimeError(f"Upload start failed {r.status_code}: {r.text[:300]}")
+    with open(path, "rb") as f:
+        r2 = requests.put(r.headers["Location"], data=f, timeout=900,
+                          headers={"Content-Type": "video/mp4"})
+    if r2.status_code not in (200, 201):
+        raise RuntimeError(f"Upload failed {r2.status_code}: {r2.text[:300]}")
     return r2.json()["id"]
 
 
