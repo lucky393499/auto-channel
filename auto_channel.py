@@ -71,20 +71,30 @@ def is_video_url(u):
     return "watch?v=" in u or "youtu.be/" in u
 
 
+def clean_channel(u):
+    """Drop tracking bits like ?si=... and a trailing /videos."""
+    u = u.split("?")[0].split("#")[0].rstrip("/")
+    return u[:-7] if u.endswith("/videos") else u
+
+
 def pick_trending(state):
-    """Pick the unprocessed video gaining views fastest (views per hour)."""
-    best, now = None, time.time()
+    """Unprocessed videos, fastest-gaining first (views per hour)."""
+    found, now = [], time.time()
     for src in CHANNELS:
-        url = src if is_video_url(src) else src.rstrip("/").removesuffix("/videos") + "/videos"
+        video = is_video_url(src)
+        url = src if video else clean_channel(src) + "/videos"
         cmd = ytdlp() + ["-J", "--skip-download"]
-        if not is_video_url(src):
-            cmd += ["--playlist-end", "6"]
+        if not video:
+            cmd += ["--playlist-end", "8"]
+        p = subprocess.run(cmd + [url], capture_output=True, text=True)
         try:
-            data = json.loads(subprocess.check_output(cmd + [url], text=True))
-        except Exception as e:
-            print(f"  could not read {src}: {e}")
+            # yt-dlp exits 1 if ANY video errored (age-restricted, members-only),
+            # but the rest of the output is still valid, so read it anyway.
+            data = json.loads(p.stdout)
+        except Exception:
+            print(f"  could not read {src}: {p.stderr[-300:]}")
             continue
-        entries = [data] if is_video_url(src) else (data.get("entries") or [])
+        entries = [data] if video else (data.get("entries") or [])
         for e in entries:
             if not e or e.get("id") in state["done"]:
                 continue
@@ -96,10 +106,9 @@ def pick_trending(state):
             age_h = max((now - (e.get("timestamp") or now)) / 3600, 6)
             if age_h > 24 * 30:
                 continue
-            velocity = (e.get("view_count") or 0) / age_h
-            if best is None or velocity > best[0]:
-                best = (velocity, e)
-    return best[1] if best else None
+            found.append(((e.get("view_count") or 0) / age_h, e))
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [e for _, e in found]
 
 
 # --------------------------------------------------------- 2. download
@@ -314,13 +323,24 @@ def main():
     state = load_state()
 
     print("1/5 Finding the fastest-rising video...")
-    entry = pick_trending(state)
-    if not entry:
+    candidates = pick_trending(state)
+    if not candidates:
         sys.exit("No new suitable video found.")
-    print(f"    -> {entry.get('title')}")
 
     print("2/5 Downloading...")
-    video, url = download(entry)
+    entry = None
+    for cand in candidates[:5]:
+        print(f"    -> {cand.get('title')}")
+        try:
+            video, url = download(cand)
+            entry = cand
+            break
+        except Exception as e:
+            print(f"    could not download, skipping: {e}")
+            state["done"].append(cand["id"])
+            save_state(state)
+    if not entry:
+        sys.exit("Could not download any candidate video.")
     print("3/5 Transcribing...")
     sents, words = transcribe(video)
     clips = pick_clips(sents)
