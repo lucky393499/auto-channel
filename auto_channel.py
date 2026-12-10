@@ -25,7 +25,7 @@ from pathlib import Path
 CHANNELS_IN_FILE = [
     # "https://www.youtube.com/@SomePodcast",
 ]
-FORMAT = os.environ.get("FORMAT", "long")   # "long" = normal 16:9 videos, "shorts" = vertical Shorts
+FORMAT = os.environ.get("FORMAT", "shorts")   # "long" = normal 16:9 videos, "shorts" = vertical Shorts
 LONG = FORMAT == "long"
 CLIPS_PER_RUN = int(os.environ.get("CLIPS_PER_RUN", 2 if LONG else 3))
 MIN_LEN, MAX_LEN = (480, 900) if LONG else (25, 55)   # video length in seconds (8-15 min / 25-55 s)
