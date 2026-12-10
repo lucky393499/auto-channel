@@ -29,6 +29,22 @@ jobs:
           sudo apt-get install -y ffmpeg fonts-liberation
           pip install -U "yt-dlp[default]" faster-whisper requests
 
+      - name: Check YouTube login
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          CID=$(printf '%s' "$YT_CLIENT_ID" | tr -d '[:space:]')
+          SEC=$(printf '%s' "$YT_CLIENT_SECRET" | tr -d '[:space:]')
+          RT=$(printf '%s' "$YT_REFRESH_TOKEN" | tr -d '[:space:]')
+          echo "lengths: id=${#CID} secret=${#SEC} token=${#RT}"
+          curl -s -X POST https://oauth2.googleapis.com/token \
+            -d "client_id=$CID" -d "client_secret=$SEC" \
+            -d "refresh_token=$RT" -d "grant_type=refresh_token" > resp.json
+          python3 -c "import json; d=json.load(open('resp.json')); print('LOGIN OK' if 'access_token' in d else d); raise SystemExit(0 if 'access_token' in d else 1)"
+          rm -f resp.json
+
       - name: Run auto channel
         env:
           CHANNELS: ${{ vars.CHANNELS }}
@@ -37,6 +53,9 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: |
+          export YT_CLIENT_ID=$(printf '%s' "$YT_CLIENT_ID" | tr -d '[:space:]')
+          export YT_CLIENT_SECRET=$(printf '%s' "$YT_CLIENT_SECRET" | tr -d '[:space:]')
+          export YT_REFRESH_TOKEN=$(printf '%s' "$YT_REFRESH_TOKEN" | tr -d '[:space:]')
           if [ -n "$YT_COOKIES" ]; then printf '%s' "$YT_COOKIES" > cookies.txt; fi
           python auto_channel.py
 
