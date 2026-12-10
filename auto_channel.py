@@ -5,7 +5,7 @@ AUTO CHANNEL - free, end to end.
 Each run it:
   1. checks the creators you listed and picks the fastest-rising new video
   2. downloads it and transcribes it (Whisper)
-  3. picks the best moments and cuts vertical 9:16 clips
+  3. picks the best moments and cuts them (normal 16:9 videos, or vertical Shorts)
   4. adds animated word-by-word captions
   5. uploads the clips to YOUR channel, scheduled a few hours apart
 
@@ -25,10 +25,12 @@ from pathlib import Path
 CHANNELS_IN_FILE = [
     # "https://www.youtube.com/@SomePodcast",
 ]
-CLIPS_PER_RUN = int(os.environ.get("CLIPS_PER_RUN", 3))
-MIN_LEN, MAX_LEN = 25, 55          # clip length (seconds)
-MODE = os.environ.get("MODE", "blur")   # "blur" (whole frame) or "crop" (zoom on center)
-QUALITY = int(os.environ.get("QUALITY", 720))   # source download height; lower = faster
+FORMAT = os.environ.get("FORMAT", "long")   # "long" = normal 16:9 videos, "shorts" = vertical Shorts
+LONG = FORMAT == "long"
+CLIPS_PER_RUN = int(os.environ.get("CLIPS_PER_RUN", 2 if LONG else 3))
+MIN_LEN, MAX_LEN = (480, 900) if LONG else (25, 55)   # video length in seconds (8-15 min / 25-55 s)
+MODE = os.environ.get("MODE", "blur")   # Shorts only: "blur" (whole frame) or "crop" (zoom on center)
+QUALITY = int(os.environ.get("QUALITY", 1080 if LONG else 720))   # source download height
 MAX_ANALYZE_MIN = 90               # only look at the first N minutes of a video
 SPACING_HOURS = int(os.environ.get("SPACING_HOURS", 8))   # gap between scheduled uploads
 UPLOAD = os.environ.get("UPLOAD", "1") == "1"   # "0" = just make the clips
@@ -188,40 +190,49 @@ def ts(t):
     return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
 
 
-ASS_HEAD = """[Script Info]
+def ass_head():
+    w, h, size, outline, margin = (1920, 1080, 54, 4, 70) if LONG else (1080, 1920, 80, 7, 480)
+    return f"""[Script Info]
 ScriptType: v4.00+
-PlayResX: 1080
-PlayResY: 1920
+PlayResX: {w}
+PlayResY: {h}
 
 [V4+ Styles]
 Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding
-Style: Default,Arial,80,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,1,0,1,7,0,2,50,50,480,1
+Style: Default,Arial,{size},&H00FFFFFF,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,1,0,1,{outline},0,2,50,50,{margin},1
 
 [Events]
 Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text
 """
-POP = r"{\fscx88\fscy88\t(0,90,\fscx118\fscy118)\c&H0000FFFF&}"   # yellow, pops in
+
+
+POP = r"{\c&H0000FFFF&}" if LONG else r"{\fscx88\fscy88\t(0,90,\fscx118\fscy118)\c&H0000FFFF&}"   # yellow word
 
 
 def clean(w):
-    return re.sub(r"[^\w'%$!?]", "", w).upper()
+    w = re.sub(r"[^\w'%$!?]", "", w)
+    return w if LONG else w.upper()
 
 
 def make_ass(words, start, end, path):
     ws = [(a, b, clean(t)) for a, b, t in words if a >= start and b <= end and clean(t)]
     lines = []
-    for k in range(0, len(ws), 3):                       # 3 words on screen at a time
-        chunk = ws[k:k + 3]
+    n = 5 if LONG else 3                                 # words on screen at a time
+    for k in range(0, len(ws), n):
+        chunk = ws[k:k + n]
         for i, (a, b, _) in enumerate(chunk):
             nxt = chunk[i + 1][0] if i + 1 < len(chunk) else b + 0.15
             parts = [(POP + t + r"{\r}") if j == i else t
                      for j, (_, _, t) in enumerate(chunk)]
             lines.append(f"Dialogue: 0,{ts(a - start)},{ts(nxt - start)},Default,,0,0,0,,{' '.join(parts)}")
-    Path(path).write_text(ASS_HEAD + "\n".join(lines), encoding="utf-8")
+    Path(path).write_text(ass_head() + "\n".join(lines), encoding="utf-8")
 
 
 def render(video, start, end, ass, out):
-    if MODE == "crop":
+    if LONG:
+        v = ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,"
+                    f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,ass={ass}"]
+    elif MODE == "crop":
         v = ["-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass={ass}"]
     else:
         fc = ("[0:v]split[a][b];[a]scale=1080:1920,boxblur=25:5[bg];"
@@ -308,8 +319,13 @@ def next_slot(state):
 
 def make_meta(entry, text, url):
     first = re.split(r"(?<=[.!?])\s", text.strip())[0]
-    title = first[:80].rstrip(" ,;:-") + " #shorts"
     who = entry.get("uploader") or entry.get("channel") or "the original creator"
+    if LONG:
+        title = first[:95].rstrip(" ,;:-")
+        title = title[:1].upper() + title[1:]
+        desc = f"{first}\n\nCredit: {who}\nOriginal video: {url}"
+        return title, desc, [who, "highlights", "clips"]
+    title = first[:80].rstrip(" ,;:-") + " #shorts"
     desc = f"{first}\n\nCredit: {who}\nFull video: {url}\n\n#shorts"
     return title, desc, [who, "shorts", "clips"]
 
