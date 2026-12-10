@@ -32,6 +32,7 @@ MIN_LEN, MAX_LEN = (480, 900) if LONG else (25, 55)   # video length in seconds 
 MODE = os.environ.get("MODE", "blur")   # Shorts only: "blur" (whole frame) or "crop" (zoom on center)
 QUALITY = int(os.environ.get("QUALITY", 1080 if LONG else 720))   # source download height
 MAX_ANALYZE_MIN = 90               # only look at the first N minutes of a video
+MAX_AGE_DAYS = int(os.environ.get("MAX_AGE_DAYS", 60))   # ignore source videos older than this
 SPACING_HOURS = int(os.environ.get("SPACING_HOURS", 8))   # gap between scheduled uploads
 UPLOAD = os.environ.get("UPLOAD", "1") == "1"   # "0" = just make the clips
 # ========================================================
@@ -82,12 +83,13 @@ def clean_channel(u):
 def pick_trending(state):
     """Unprocessed videos, fastest-gaining first (views per hour)."""
     found, now = [], time.time()
+    min_src = 900 if LONG else 240                 # source must be at least 15 min (long) / 4 min (Shorts)
     for src in CHANNELS:
         video = is_video_url(src)
         url = src if video else clean_channel(src) + "/videos"
         cmd = ytdlp() + ["-J", "--skip-download"]
         if not video:
-            cmd += ["--playlist-end", "8"]
+            cmd += ["--playlist-end", "12"]
         p = subprocess.run(cmd + [url], capture_output=True, text=True)
         try:
             # yt-dlp exits 1 if ANY video errored (age-restricted, members-only),
@@ -97,18 +99,31 @@ def pick_trending(state):
             print(f"  could not read {src}: {p.stderr[-300:]}")
             continue
         entries = [data] if video else (data.get("entries") or [])
+        n = {"readable": 0, "unreadable": 0, "used": 0, "length": 0, "live": 0, "old": 0, "ok": 0}
         for e in entries:
-            if not e or e.get("id") in state["done"]:
+            if not e:
+                n["unreadable"] += 1
+                continue
+            n["readable"] += 1
+            if e.get("id") in state["done"]:
+                n["used"] += 1
                 continue
             dur = e.get("duration") or 0
-            if not (900 <= dur <= 3 * 3600):                      # 15 min - 3 h
+            if not (min_src <= dur <= 4 * 3600):
+                n["length"] += 1
                 continue
             if e.get("live_status") in ("is_live", "is_upcoming"):
+                n["live"] += 1
                 continue
             age_h = max((now - (e.get("timestamp") or now)) / 3600, 6)
-            if age_h > 24 * 30:
+            if age_h > 24 * MAX_AGE_DAYS:
+                n["old"] += 1
                 continue
+            n["ok"] += 1
             found.append(((e.get("view_count") or 0) / age_h, e))
+        print(f"  {src.split('?')[0]}: readable {n['readable']}, unreadable {n['unreadable']}, "
+              f"already used {n['used']}, wrong length {n['length']}, live {n['live']}, "
+              f"too old {n['old']}, usable {n['ok']}")
     found.sort(key=lambda x: x[0], reverse=True)
     return [e for _, e in found]
 
@@ -341,7 +356,7 @@ def main():
     print("1/5 Finding the fastest-rising video...")
     candidates = pick_trending(state)
     if not candidates:
-        sys.exit("No new suitable video found.")
+        sys.exit("No new suitable video found (see the per-channel counts above).")
 
     print("2/5 Downloading...")
     entry = None
