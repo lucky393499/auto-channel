@@ -231,13 +231,13 @@ def make_ass(words, start, end, path):
 def render(video, start, end, ass, out):
     if LONG:
         v = ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,"
-                    f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,ass={ass}"]
+                    f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,ass={ass},setsar=1"]
     elif MODE == "crop":
-        v = ["-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass={ass}"]
+        v = ["-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass={ass},setsar=1"]
     else:
         fc = ("[0:v]split[a][b];[a]scale=1080:1920,boxblur=25:5[bg];"
               "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-              f"ass={ass}[v]")
+              f"ass={ass},setsar=1[v]")
         v = ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
     run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-i", video,
          "-t", str(end - start), *v, "-c:v", "libx264", "-preset", "veryfast",
