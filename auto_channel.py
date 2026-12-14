@@ -6,7 +6,8 @@ Each run it:
   1. checks the creators you listed and picks the fastest-rising new video
   2. downloads it and transcribes it (Whisper)
   3. picks the best moments and cuts them (normal 16:9 videos, or vertical Shorts)
-  4. adds animated word-by-word captions
+  4. tightens the edit (cuts long silences), adds sound effects and animated captions
+     (Hindi/Urdu speech gets captions in Hinglish, i.e. Roman letters)
   5. uploads the clips to YOUR channel, scheduled a few hours apart
 
 Commands:
@@ -16,9 +17,11 @@ Commands:
 Only list creators who allow clipping/reuse of their videos.
 Settings can be edited below or set as environment variables (GitHub Actions).
 """
-import json, os, re, shutil, subprocess, sys, time
+import json, os, re, shutil, subprocess, sys, time, wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from hinglish import HINGLISH_PROMPT, hinglish_text, hinglish_token
 
 # ======================= SETTINGS =======================
 # Channel links (or single video links) of creators who ALLOW clipping.
@@ -35,6 +38,9 @@ MAX_ANALYZE_MIN = 90               # only look at the first N minutes of a video
 MAX_AGE_DAYS = int(os.environ.get("MAX_AGE_DAYS", 60))   # ignore source videos older than this
 SPACING_HOURS = int(os.environ.get("SPACING_HOURS", 8))   # gap between scheduled uploads
 UPLOAD = os.environ.get("UPLOAD", "1") == "1"   # "0" = just make the clips
+SFX = os.environ.get("SFX", "1") == "1"             # synthesized sound effects (whoosh, pop, ding)
+TIGHTEN = os.environ.get("TIGHTEN", "1") == "1"     # cut long silences (jump cuts)
+HINGLISH = os.environ.get("HINGLISH", "1") == "1"   # Hindi/Urdu speech -> Hinglish captions
 # ========================================================
 
 CHANNELS = [c for c in re.split(r"[\s,]+", os.environ.get("CHANNELS", "")) if c] or CHANNELS_IN_FILE
@@ -44,7 +50,12 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 HOOKS = {"secret", "never", "always", "mistake", "truth", "crazy", "insane",
          "biggest", "worst", "best", "why", "how", "money", "stop", "nobody",
-         "everyone", "actually", "wrong", "lesson", "story", "problem", "real"}
+         "everyone", "actually", "wrong", "lesson", "story", "problem", "real",
+         # Hinglish hooks
+         "kyun", "kaise", "sach", "galti", "paisa", "paise", "lakh", "crore", "kabhi", "sabse",
+         "pagal", "gajab", "dhoka", "raaz", "mushkil", "jhooth", "khatra", "zabardast"}
+MONEY = {"money", "paisa", "paise", "lakh", "lakhs", "crore", "million", "billion", "rupees",
+         "dollars", "hazaar", "thousand"}
 
 
 def run(cmd):
@@ -148,15 +159,24 @@ def transcribe(video):
     wav = str(WORK / "audio.wav")
     run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-t", str(MAX_ANALYZE_MIN * 60),
          "-vn", "-ac", "1", "-ar", "16000", wav])
-    model = WhisperModel(os.environ.get("WHISPER_MODEL", "small" if gpu else "base"),
+    model = WhisperModel(os.environ.get("WHISPER_MODEL", "small"),
                          device="cuda" if gpu else "cpu",
                          compute_type="float16" if gpu else "int8")
-    segs, _ = model.transcribe(wav, word_timestamps=True, vad_filter=True)
+    segs, info = model.transcribe(wav, word_timestamps=True, vad_filter=True)
+    hindi = HINGLISH and info.language in ("hi", "ur")
+    print(f"    spoken language: {info.language}" + (" -> Hinglish captions" if hindi else ""))
+    if hindi:                              # Urdu and Hindi sound the same: read both as Hindi
+        segs, info = model.transcribe(wav, language="hi", initial_prompt=HINGLISH_PROMPT,
+                                      word_timestamps=True, vad_filter=True)
     sents, words = [], []
     for s in segs:
-        sents.append({"start": s.start, "end": s.end, "text": s.text.strip()})
+        text = s.text.strip()
+        sents.append({"start": s.start, "end": s.end,
+                      "text": hinglish_text(text) if hindi else text})
         for w in (s.words or []):
-            words.append((w.start, w.end, w.word.strip()))
+            tok = w.word.strip()
+            if tok:
+                words.append((w.start, w.end, hinglish_token(tok) if hindi else tok))
     return sents, words
 
 
@@ -243,20 +263,147 @@ def make_ass(words, start, end, path):
     Path(path).write_text(ass_head() + "\n".join(lines), encoding="utf-8")
 
 
-def render(video, start, end, ass, out):
-    if LONG:
-        v = ["-vf", "scale=1920:1080:force_original_aspect_ratio=decrease,"
-                    f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,ass={ass},setsar=1"]
-    elif MODE == "crop":
-        v = ["-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass={ass},setsar=1"]
+SR = 44100
+
+
+def _band_noise(n, lo, hi, rng):
+    import numpy as np
+    X = np.fft.rfft(rng.standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / SR)
+    X[(f < lo) | (f > hi)] = 0
+    return np.fft.irfft(X, n)
+
+
+def _sfx_bank():
+    """Sound effects made from scratch (no files, no copyright)."""
+    import numpy as np
+    rng = np.random.default_rng(7)
+
+    def norm(y):
+        return y / (np.max(np.abs(y)) + 1e-9)
+    n = int(0.55 * SR)
+    t = np.linspace(0, 1, n)
+    whoosh = norm((_band_noise(n, 150, 1200, rng) * (1 - t) + _band_noise(n, 1500, 7000, rng) * t)
+                  * np.sin(np.pi * t) ** 1.5)
+    t = np.arange(int(0.16 * SR)) / SR
+    pop = norm(np.sin(2 * np.pi * (1600 * t - 4000 * t * t)) * np.exp(-28 * t))
+    t = np.arange(int(0.5 * SR)) / SR
+    thud = norm(np.sin(2 * np.pi * (120 * t - 120 * t * t)) * np.exp(-7 * t))
+    t = np.arange(int(0.7 * SR)) / SR
+    ding = norm((np.sin(2 * np.pi * 1320 * t) + 0.35 * np.sin(2 * np.pi * 2640 * t)) * np.exp(-9 * t))
+    return {"whoosh": whoosh, "pop": pop, "thud": thud, "ding": ding}
+
+
+def sfx_events(rwords):
+    """Where to put sounds: an intro whoosh, then a pop/ding on key words (not too often)."""
+    ev = [(0.0, "whoosh", 0.32), (0.42, "thud", 0.30)]
+    last, count = -9.0, 0
+    for a, b, t in rwords:
+        if a < 1.2 or count >= 5 or a - last < 2.5:
+            continue
+        w = re.sub(r"[^\w]", "", t.lower())
+        if any(c.isdigit() for c in w) or w in MONEY:
+            ev.append((max(a - 0.03, 0.0), "ding", 0.22))
+        elif w in HOOKS or t.endswith(("!", "?")):
+            ev.append((max(a - 0.03, 0.0), "pop", 0.30))
+        else:
+            continue
+        last, count = a, count + 1
+    return ev
+
+
+def build_sfx(events, total, path):
+    import numpy as np
+    bank = _sfx_bank()
+    n = int((total + 1.0) * SR)
+    track = np.zeros(n)
+    for t, kind, gain in events:
+        i = int(max(t, 0.0) * SR)
+        seg = bank[kind][: max(0, n - i)]
+        track[i:i + len(seg)] += seg * gain
+    y = np.clip(track, -1, 1)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    pcm = (np.stack([y, y], axis=1) * 32767).astype("<i2")
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(2)
+        f.setsampwidth(2)
+        f.setframerate(SR)
+        f.writeframes(pcm.tobytes())
+
+
+def keep_intervals(cw, start, end):
+    """Stretches of the clip to keep: long silences are cut down to a short breath."""
+    dur = end - start
+    ws = [(a - start, b - start) for a, b, _ in cw]
+    if len(ws) < 3:
+        return [(0.0, dur)]
+    pad, keep, cur = 0.15, [], max(0.0, ws[0][0] - 0.25)
+    for (a0, b0), (a1, b1) in zip(ws, ws[1:]):
+        if a1 - b0 > 0.7:
+            keep.append((cur, b0 + pad))
+            cur = a1 - pad
+    keep.append((cur, min(dur, ws[-1][1] + 0.35)))
+    keep = [(a, b) for a, b in keep if b - a > 0.2]
+    return keep if keep and sum(b - a for a, b in keep) >= 8 else [(0.0, dur)]
+
+
+def remap(cw, keep, start):
+    """Word times after the silences are cut (relative to the new, shorter clip)."""
+    out = []
+    for a, b, t in cw:
+        ra, rb, off = a - start, b - start, 0.0
+        for ka, kb in keep:
+            if ka - 1e-6 <= ra <= kb + 1e-6:
+                out.append((ra - ka + off, min(rb, kb) - ka + off, t))
+                break
+            off += kb - ka
+    return out
+
+
+def clip_title(cw):
+    out = []
+    for _, _, t in cw[:14]:
+        out.append(t)
+        if re.search(r"[.!?]$", t):
+            break
+    return " ".join(out)
+
+
+def render(video, start, end, ass, out, keep=None, sfx=None):
+    parts = []
+    if keep and len(keep) > 1:                              # cut the silences, then join the pieces
+        k = len(keep)
+        parts.append("[0:v]split=%d" % k + "".join(f"[v{i}]" for i in range(k)))
+        parts.append("[0:a]asplit=%d" % k + "".join(f"[a{i}]" for i in range(k)))
+        for i, (a, b) in enumerate(keep):
+            parts.append(f"[v{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[tv{i}]")
+            parts.append(f"[a{i}]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[ta{i}]")
+        parts.append("".join(f"[tv{i}][ta{i}]" for i in range(k)) + f"concat=n={k}:v=1:a=1[cv][ca]")
+        vsrc, asrc = "[cv]", "[ca]"
     else:
-        fc = ("[0:v]split[a][b];[a]scale=1080:1920,boxblur=25:5[bg];"
-              "[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-              f"ass={ass},setsar=1[v]")
-        v = ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
-    run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-i", video,
-         "-t", str(end - start), *v, "-c:v", "libx264", "-preset", "veryfast",
-         "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(out)])
+        vsrc, asrc = "[0:v]", "[0:a]"
+    if LONG:
+        parts.append(f"{vsrc}scale=1920:1080:force_original_aspect_ratio=decrease,"
+                     f"pad=1920:1080:(ow-iw)/2:(oh-ih)/2,ass={ass},setsar=1[v]")
+    elif MODE == "crop":
+        parts.append(f"{vsrc}crop=ih*9/16:ih,scale=1080:1920,ass={ass},setsar=1[v]")
+    else:
+        parts.append(f"{vsrc}split[sa][sb];[sa]scale=1080:1920,boxblur=25:5[bg];"
+                     f"[sb]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,ass={ass},setsar=1[v]")
+    if sfx:
+        parts.append(f"{asrc}aformat=sample_rates=44100:channel_layouts=stereo[am];"
+                     "[1:a]aformat=sample_rates=44100:channel_layouts=stereo[sf];"
+                     "[am][sf]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                     "loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+    else:
+        parts.append(f"{asrc}loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-t", str(end - start), "-i", video]
+    if sfx:
+        cmd += ["-i", str(sfx)]
+    cmd += ["-filter_complex", ";".join(parts), "-map", "[v]", "-map", "[aout]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-movflags", "+faststart", str(out)]
+    run(cmd)
 
 
 # ------------------------------------------------------ 5. YouTube upload
@@ -320,7 +467,7 @@ def upload(path, title, desc, tags, publish_at):
         r2 = requests.put(r.headers["Location"], data=f, timeout=900,
                           headers={"Content-Type": "video/mp4"})
     if r2.status_code not in (200, 201):
-        raise RuntimeError(f"Upload failed {r2.status_code}: {r2.text[:300]}")
+      raise RuntimeError(f"Upload failed {r2.status_code}: {r2.text[:300]}")
     return r2.json()["id"]
 
 
@@ -340,7 +487,8 @@ def make_meta(entry, text, url):
         title = title[:1].upper() + title[1:]
         desc = f"{first}\n\nCredit: {who}\nOriginal video: {url}"
         return title, desc, [who, "highlights", "clips"]
-    title = first[:80].rstrip(" ,;:-") + " #shorts"
+    title = first[:80].rstrip(" ,;:-")
+    title = title[:1].upper() + title[1:] + " #shorts"
     desc = f"{first}\n\nCredit: {who}\nFull video: {url}\n\n#shorts"
     return title, desc, [who, "shorts", "clips"]
 
@@ -379,12 +527,28 @@ def main():
     OUT.mkdir(exist_ok=True)
     uploaded = 0
     for n, (sc, st, en, text) in enumerate(clips, 1):
+        cw = [w for w in words if w[0] >= st and w[1] <= en]
+        keep = keep_intervals(cw, st, en) if TIGHTEN else [(0.0, en - st)]
+        rw = remap(cw, keep, st)
         ass, mp4 = OUT / f"{entry['id']}_{n}.ass", OUT / f"{entry['id']}_{n}.mp4"
-        make_ass(words, st, en, ass.as_posix())
-        render(video, st, en, ass.as_posix(), mp4)
+        sfx = None
+        if SFX:
+            try:
+                sfx = WORK / "sfx.wav"
+                build_sfx(sfx_events(rw), sum(b - a for a, b in keep), sfx)
+            except Exception as e:
+                print("    no sound effects this time:", e)
+                sfx = None
+        try:
+            make_ass(rw, 0.0, 1e9, ass.as_posix())
+            render(video, st, en, ass.as_posix(), mp4, keep, sfx)
+        except Exception as e:                                # never lose the clip: fall back to a plain edit
+            print("    edit failed, making the plain version:", e)
+            make_ass([(a - st, b - st, t) for a, b, t in cw], 0.0, 1e9, ass.as_posix())
+            render(video, st, en, ass.as_posix(), mp4)
         ass.unlink()
         if UPLOAD:
-            title, desc, tags = make_meta(entry, text, url)
+            title, desc, tags = make_meta(entry, clip_title(cw) or text, url)
             slot = next_slot(state)
             try:
                 vid = upload(str(mp4), title, desc, tags, slot)
